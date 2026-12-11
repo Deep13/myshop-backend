@@ -53,6 +53,40 @@ $result = [
   ],
 ];
 
+// ── Today vs the usual for this weekday ─────────────────────────────────
+// Compares today's sales so far with the same weekday over the last 8 weeks,
+// counted only up to the current time of day, so 2 pm is measured against
+// other days' takings by 2 pm, not their whole day. One query over 8 dates,
+// served by the invoice_date index. Days with no sales (shop closed) are
+// left out so they don't drag the average down.
+$paceDates = [];
+for ($w = 1; $w <= 8; $w++) $paceDates[] = date("Y-m-d", strtotime("-$w week"));
+$nowTime = date("H:i:s");
+$inList = "'" . implode("','", $paceDates) . "'";   // dates built here, not user input
+$paceRows = $conn->query("
+  SELECT invoice_date,
+         SUM(rounded_final_total) AS full_day,
+         SUM(CASE WHEN TIME(created_at) <= '$nowTime' OR DATE(created_at) <> invoice_date THEN rounded_final_total ELSE 0 END) AS so_far
+  FROM invoices
+  WHERE invoice_date IN ($inList)
+  GROUP BY invoice_date
+  HAVING full_day > 0
+")->fetch_all(MYSQLI_ASSOC);
+$paceDays = count($paceRows);
+$avgSoFar = $paceDays ? array_sum(array_column($paceRows, "so_far")) / $paceDays : 0;
+$avgFull  = $paceDays ? array_sum(array_column($paceRows, "full_day")) / $paceDays : 0;
+$todayTotal = $result["sales"]["today"]["total"];
+$result["weekday_pace"] = [
+  "weekday"      => date("l"),
+  "as_of"        => date("H:i"),
+  "today"        => round($todayTotal, 2),
+  "avg_so_far"   => round($avgSoFar, 2),
+  "avg_full_day" => round($avgFull, 2),
+  "diff"         => round($todayTotal - $avgSoFar, 2),
+  "diff_pct"     => $avgSoFar > 0 ? round(($todayTotal - $avgSoFar) / $avgSoFar * 100, 1) : null,
+  "days"         => $paceDays,
+];
+
 // Add custom period when ?from=&to= are valid
 if ($hasCustom) {
   $result["sales"]["custom"]    = salesTotal($conn, $customFrom, $customTo);
