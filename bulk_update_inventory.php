@@ -7,6 +7,7 @@ if ($_SERVER["REQUEST_METHOD"] === "OPTIONS") { http_response_code(200); exit; }
 if ($_SERVER["REQUEST_METHOD"] !== "POST") { http_response_code(405); echo json_encode(["status"=>"error","message"=>"Method not allowed"]); exit; }
 
 include "db.php";
+require_once __DIR__ . "/bulk_stock.php";
 
 // Quick edit of MRP, sale price and stock on many batches at once — the
 // Inventory page's Quick Edit grid and the mobile scan screen.
@@ -33,7 +34,7 @@ function optNum($c, $k) {
 }
 
 $stmtGet = $conn->prepare("
-  SELECT inv.id, inv.item_id, inv.batch_no, i.name,
+  SELECT inv.id, inv.item_id, inv.batch_no, i.name, i.is_bulk, i.mrp AS item_mrp, i.sale_price AS item_sale,
          (SELECT MAX(x.id) FROM inventory x WHERE x.item_id = inv.item_id) AS newest_id
   FROM inventory inv JOIN items i ON i.id = inv.item_id
   WHERE inv.id = ? LIMIT 1
@@ -41,7 +42,7 @@ $stmtGet = $conn->prepare("
 
 $conn->begin_transaction();
 try {
-  $updated = 0;
+  $updated = 0; $repriced = 0;
   foreach ($changes as $c) {
     $invId = intval($c["inventoryId"] ?? 0);
     $mrp   = optNum($c, "mrp");
@@ -92,11 +93,22 @@ try {
       $st->bind_param($iTypes, ...$iVals);
       if (!$st->execute()) throw new Exception("Item update failed: " . $st->error);
       $st->close();
+
+      // A bulk item's prices are per kg and drive its pack sizes, the same as
+      // when the item is edited (update_item.php) or bought (item_master_sync.php).
+      // Only prices that actually moved are passed on, so a hand-set pack price
+      // survives a save that leaves the bulk price as it was.
+      if (intval($row["is_bulk"]) === 1) {
+        $moved = [];
+        if ($mrp !== null  && abs(floatval($row["item_mrp"])  - $mrp)  > 0.005) $moved[] = "mrp";
+        if ($sale !== null && abs(floatval($row["item_sale"]) - $sale) > 0.005) $moved[] = "sale";
+        if ($moved) { reprice_packs($conn, intval($row["item_id"]), 0, $moved); $repriced++; }
+      }
     }
   }
   $stmtGet->close();
   $conn->commit();
-  echo json_encode(["status"=>"success","updated"=>$updated]);
+  echo json_encode(["status"=>"success","updated"=>$updated,"repricedBulk"=>$repriced]);
 } catch (Exception $e) {
   $conn->rollback();
   http_response_code(400);
